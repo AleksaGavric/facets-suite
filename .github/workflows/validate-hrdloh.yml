@@ -1,0 +1,76 @@
+name: Validate HRD-LOH regression
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Exact FACETS Suite PR commit to validate
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  scores:
+    name: ${{ matrix.os }} / R ${{ matrix.r }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-latest]
+        r: ['4.4', 'release']
+    env:
+      GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.revision }}
+      - uses: actions/checkout@v6
+        with:
+          ref: 7d54d0f67e3136bd60d94ad810a9c855df113096
+          path: baseline
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: ${{ matrix.r }}
+          use-public-rspm: true
+      - uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          dependencies: '"hard"'
+          extra-packages: any::testthat, any::pkgload
+      - name: Verify tested commit and affected score tests
+        shell: Rscript {0}
+        env:
+          EXPECTED_REVISION: ${{ inputs.revision }}
+        run: |
+          stopifnot(system2('git', c('rev-parse', 'HEAD'), stdout=TRUE) == Sys.getenv('EXPECTED_REVISION'))
+          pkgload::load_all('.', quiet=TRUE)
+          existing = as.data.frame(testthat::test_file('tests/testthat/test-copy-number-scores.R', reporter='summary', stop_on_failure=TRUE))
+          fixed = as.data.frame(testthat::test_file('tests/testthat/test-hrdloh.R', reporter='summary', stop_on_failure=TRUE))
+          stopifnot(sum(existing$passed) == 4, sum(fixed$passed) == 14, !any(fixed$skipped))
+          original = new.env(parent=asNamespace('facetsSuite'))
+          sys.source('baseline/R/copy-number-scores.R', envir=original)
+          regression = as.data.frame(testthat::test_file('tests/testthat/test-hrdloh.R', env=original, reporter='summary', stop_on_failure=FALSE))
+          stopifnot(sum(regression$failed) == 6, !any(regression$error), !any(regression$skipped))
+          cat('CONFIRMED: 18 affected assertions pass; 6 reproduce the bug on original source.\n')
+          sessionInfo()
+      - name: Record original full-suite results
+        shell: Rscript {0}
+        run: |
+          result = as.data.frame(testthat::test_local('baseline', reporter='summary', stop_on_failure=FALSE))
+          saveRDS(result, 'full-baseline.rds')
+      - name: Compare full suite against original source
+        shell: Rscript {0}
+        run: |
+          fixed = as.data.frame(testthat::test_local('.', reporter='summary', stop_on_failure=FALSE))
+          original = readRDS('full-baseline.rds')
+          saveRDS(fixed, 'full-fixed.rds')
+          columns = c('file', 'test', 'failed', 'skipped', 'error', 'passed')
+          old = original[, columns]
+          shared = fixed[fixed$file != 'test-hrdloh.R', columns]
+          rownames(old) = rownames(shared) = NULL
+          stopifnot(identical(old, shared))
+          cat('CONFIRMED: original tests have identical pass/fail/error/skip results.\n')
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: full-suite-${{ matrix.os }}-${{ matrix.r }}
+          path: full-*.rds
